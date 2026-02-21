@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description"
+        content="InfoFlow AI — Intelligent internal knowledge hub powered by RAG. Ask questions, get cited answers from company documents.">
+    <title>InfoFlow AI — Internal Knowledge Hub</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+    <!-- Ambient background blobs -->
+    <div class="ambient-bg">
+        <div class="blob blob-1"></div>
+        <div class="blob blob-2"></div>
+        <div class="blob blob-3"></div>
+    </div>
+
+    <div class="app-container">
+        <!-- ==================== SIDEBAR ==================== -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="logo">
+                    <div class="logo-icon">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                            <path d="M2 17l10 5 10-5" />
+                            <path d="M2 12l10 5 10-5" />
+                        </svg>
+                    </div>
+                    <div class="logo-text">
+                        <h1>InfoFlow AI</h1>
+                        <span>Knowledge Hub v2.0</span>
+                    </div>
+                </div>
+                <button class="sidebar-close" id="sidebarClose">✕</button>
+            </div>
+
+            <!-- Stats -->
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="stat-value" id="statDocs">0</div>
+                    <div class="stat-label">Documents</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value" id="statChunks">0</div>
+                    <div class="stat-label">Chunks</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value" id="statCategories">0</div>
+                    <div class="stat-label">Categories</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-value" id="statQueries">0</div>
+                    <div class="stat-label">Queries</div>
+                </div>
+            </div>
+
+            <!-- Category Filters -->
+            <div class="sidebar-section">
+                <h3>Filter by Category</h3>
+                <div class="category-list" id="categoryList">
+                    <button class="category-btn active" data-category="">
+                        <span class="cat-icon">📚</span> All Categories
+                    </button>
+                </div>
+            </div>
+
+            <!-- Suggested Queries -->
+            <div class="sidebar-section">
+                <h3>Quick Queries</h3>
+                <div class="suggestions">
+                    <button class="suggestion-chip" data-query="What is the annual leave policy?">🏖️ Leave
+                        policy</button>
+                    <button class="suggestion-chip" data-query="How to reset my VPN password?">🔑 VPN help</button>
+                    <button class="suggestion-chip" data-query="What are the company holidays this year?">📅
+                        Holidays</button>
+                    <button class="suggestion-chip" data-query="How do I submit expense reports?">💰 Expenses</button>
+                    <button class="suggestion-chip" data-query="What is the work from home policy?">🏠 WFH
+                        policy</button>
+                    <button class="suggestion-chip" data-query="What is the referral bonus?">👥 Referrals</button>
+                    <button class="suggestion-chip" data-query="How does the performance review work?">📊
+                        Reviews</button>
+                    <button class="suggestion-chip" data-query="What health insurance benefits do we have?">🏥
+                        Insurance</button>
+                </div>
+            </div>
+
+            <!-- Conversation History -->
+            <div class="sidebar-section">
+                <h3>Recent Conversations</h3>
+                <div class="conversation-list" id="conversationList">
+                    <div class="conv-empty">No conversations yet</div>
+                </div>
+            </div>
+
+            <!-- Actions -->
+            <div class="sidebar-section sidebar-actions">
+                <button class="btn-manage-docs" id="btnManageDocs">
+                    <span>📁</span> Manage Documents
+                </button>
+                <a href="/analytics" class="btn-manage-docs" style="text-decoration:none; margin-top:6px;">
+                    <span>📊</span> Analytics Dashboard
+                </a>
+            </div>
+        </aside>
+
+        <!-- ==================== MAIN CONTENT ==================== -->
+        <main class="main-content">
+            <!-- Top Bar -->
+            <div class="top-bar">
+                <button class="menu-toggle" id="menuToggle">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="3" y1="6" x2="21" y2="6" />
+                        <line x1="3" y1="12" x2="21" y2="12" />
+                        <line x1="3" y1="18" x2="21" y2="18" />
+                    </svg>
+                </button>
+                <div class="top-bar-title">
+                    <div class="status-dot"></div>
+                    <span>Connected to Knowledge Base</span>
+                </div>
+                <div class="top-bar-actions">
+                    <button class="btn-icon" id="btnNewChat" title="New Chat">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2">
+                            <line x1="12" y1="5" x2="12" y2="19" />
+                            <line x1="5" y1="12" x2="19" y2="12" />
+                        </svg>
+                    </button>
+                    <button class="btn-icon" id="btnExportChat" title="Export Chat">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="7 10 12 15 17 10" />
+                            <line x1="12" y1="15" x2="12" y2="3" />
+                        </svg>
+                    </button>
+                    <button class="btn-icon" id="btnClearChat" title="Clear Chat">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2">
+                            <polyline points="3 6 5 6 21 6" />
+                            <path d="M19 6l-2 14H7L5 6" />
+                            <path d="M10 11v6" />
+                            <path d="M14 11v6" />
+                            <path d="M9 6V4h6v2" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Messages Area -->
+            <div class="messages-container" id="messagesContainer">
+                <!-- Welcome screen -->
+                <div class="welcome-screen" id="welcomeScreen">
+                    <div class="welcome-icon">
+                        <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                            <path d="M2 17l10 5 10-5" />
+                            <path d="M2 12l10 5 10-5" />
+                        </svg>
+                    </div>
+                    <h2>Welcome to InfoFlow AI</h2>
+                    <p>Your intelligent internal knowledge assistant. Ask me anything about company policies, IT
+                        support, HR guidelines, and more.</p>
+                    <div class="welcome-cards">
+                        <div class="welcome-card" data-query="What is the annual leave policy and how do I apply?">
+                            <div class="wc-icon">🏖️</div>
+                            <div class="wc-text"><strong>Leave Policy</strong><span>Learn about annual leave, sick
+                                    leave, and how to apply</span></div>
+                        </div>
+                        <div class="welcome-card" data-query="How to set up VPN and troubleshoot connection issues?">
+                            <div class="wc-icon">🔧</div>
+                            <div class="wc-text"><strong>IT Support</strong><span>VPN setup, password reset, software
+                                    requests</span></div>
+                        </div>
+                        <div class="welcome-card" data-query="What is the work from home policy and WFH allowances?">
+                            <div class="wc-icon">🏠</div>
+                            <div class="wc-text"><strong>WFH Policy</strong><span>Remote work guidelines, eligibility,
+                                    allowances</span></div>
+                        </div>
+                        <div class="welcome-card"
+                            data-query="What health insurance and wellness benefits are available?">
+                            <div class="wc-icon">🏥</div>
+                            <div class="wc-text"><strong>Benefits</strong><span>Insurance, wellness programs, employee
+                                    perks</span></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Messages rendered here -->
+                <div class="messages" id="messages"></div>
+            </div>
+
+            <!-- Input Area -->
+            <div class="input-area">
+                <div class="input-wrapper">
+                    <div class="selected-category" id="selectedCategory" style="display:none;">
+                        <span id="selectedCategoryText"></span>
+                        <button id="clearCategory" title="Clear filter">✕</button>
+                    </div>
+                    <textarea id="queryInput" placeholder="Ask anything about company policies, IT, HR..."
+                        rows="1"></textarea>
+                    <button class="send-btn" id="sendBtn" disabled title="Send message">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="2">
+                            <line x1="22" y1="2" x2="11" y2="13" />
+                            <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="input-footer">InfoFlow AI • Powered by RAG + Groq LLM • Embedding-based retrieval</div>
+            </div>
+        </main>
+    </div>
+
+    <!-- ==================== DOCUMENT MODAL ==================== -->
+    <div class="modal-overlay" id="docModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h2>📁 Document Management</h2>
+                <button class="modal-close" id="docModalClose">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="upload-area" id="uploadArea">
+                    <div class="upload-icon">
+                        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="1.5">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="17 8 12 3 7 8" />
+                            <line x1="12" y1="3" x2="12" y2="15" />
+                        </svg>
+                    </div>
+                    <p>Drag &amp; drop files here, or <span class="upload-link" id="uploadLink">browse files</span></p>
+                    <span class="upload-hint">Supports .md, .txt, .pdf, .csv — Max 10MB per file — Multiple files
+                        OK</span>
+                    <input type="file" id="fileInput" multiple accept=".md,.txt,.text,.pdf,.csv" style="display:none;">
+                </div>
+                <div class="upload-progress" id="uploadProgress" style="display:none;">
+                    <div class="upload-progress-bar">
+                        <div class="upload-progress-fill" id="uploadProgressFill"></div>
+                    </div>
+                    <span class="upload-progress-text" id="uploadProgressText"></span>
+                </div>
+                <div class="doc-list-header">
+                    <h3>Indexed Documents</h3>
+                    <span class="doc-count" id="docCount">0 documents</span>
+                </div>
+                <div class="doc-list" id="docList">
+                    <div class="doc-list-empty">Loading documents...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== FEEDBACK MODAL ==================== -->
+    <div class="modal-overlay" id="feedbackModal">
+        <div class="modal" style="max-width:420px;">
+            <div class="modal-header">
+                <h2>💬 Share Feedback</h2>
+                <button class="modal-close" id="feedbackModalClose">✕</button>
+            </div>
+            <div class="modal-body">
+                <p style="color:var(--text-secondary);font-size:0.88rem;margin-bottom:14px;">What went wrong? Your
+                    feedback helps improve answers.</p>
+                <textarea id="feedbackComment" rows="3"
+                    placeholder="Optional: Tell us what was wrong or could be improved..."
+                    style="width:100%;background:var(--bg-input);border:1px solid var(--border-color);border-radius:var(--radius-sm);color:var(--text-primary);font-family:var(--font);font-size:0.88rem;padding:12px;resize:none;outline:none;"></textarea>
+                <button class="send-feedback-btn" id="sendFeedbackBtn">Submit Feedback</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+
+</html>
