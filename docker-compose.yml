@@ -1,0 +1,21 @@
+version: '3.8'
+
+services:
+  infoflow-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: infoflow-ai
+    ports:
+      - "9000:9000"
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=9000
+    volumes:
+      # Persists RAG conversation history, analytics, and settings
+      - ./data:/app/data
+      # Mounts the knowledge base documents so they can be modified on the host
+      - ./knowledge_base:/app/knowledge_base
+    restart: unless-stopped
