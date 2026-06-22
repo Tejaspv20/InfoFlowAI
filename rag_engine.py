@@ -9,6 +9,8 @@ import csv
 import io
 import json
 import hashlib
+import heapq
+import re
 import time
 import uuid
 import logging
@@ -28,6 +30,15 @@ EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 CHUNK_SIZE = 350       # words
 CHUNK_OVERLAP = 75     # words
 TOP_K = 3
+MIN_RELEVANCE_SCORE = 0.15
+LOW_CONFIDENCE_SCORE = 0.30
+RERANK_SEMANTIC_WEIGHT = 0.85
+RERANK_LEXICAL_WEIGHT = 0.15
+RERANK_CANDIDATE_MULTIPLIER = 5
+INDEX_EMBEDDINGS_FILE = DATA_DIR / "embeddings_index.npy"
+INDEX_MANIFEST_FILE = DATA_DIR / "index_manifest.json"
+INDEX_METADATA_FILE = DATA_DIR / "chunk_metadata.json"
+assert abs((RERANK_SEMANTIC_WEIGHT + RERANK_LEXICAL_WEIGHT) - 1.0) < 1e-9
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("infoflow")
@@ -55,22 +66,28 @@ def get_embedding_model():
 # Document / Chunk data classes
 # ---------------------------------------------------------------------------
 class Document:
-    def __init__(self, doc_id: str, filename: str, category: str, content: str, chunk_count: int = 0):
+    def __init__(self, doc_id: str, filename: str, category: str, content: str,
+                 chunk_count: int = 0, created_at: Optional[str] = None,
+                 updated_at: Optional[str] = None):
         self.doc_id = doc_id
         self.filename = filename
         self.category = category
         self.content = content
         self.chunk_count = chunk_count
+        self.created_at = created_at or datetime.now().isoformat()
+        self.updated_at = updated_at or self.created_at
 
 
 class Chunk:
-    def __init__(self, chunk_id: str, doc_id: str, filename: str, category: str, text: str, position: int):
+    def __init__(self, chunk_id: str, doc_id: str, filename: str, category: str, text: str,
+                 position: int, created_at: Optional[str] = None):
         self.chunk_id = chunk_id
         self.doc_id = doc_id
         self.filename = filename
         self.category = category
         self.text = text
         self.position = position
+        self.created_at = created_at or datetime.now().isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +192,32 @@ def extract_text(file_path: Path) -> str:
         return file_path.read_text(encoding="utf-8", errors="ignore")
 
 
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def preprocess_query(query: str) -> str:
+    return normalize_text(query)
+
+
+def tokenize(text: str) -> set[str]:
+    return set(re.findall(r"\b[a-z0-9]+\b", text.lower()))
+
+
+def lexical_overlap_score(query_tokens: set[str], text: str) -> float:
+    if not query_tokens:
+        return 0.0
+    chunk_tokens = tokenize(text)
+    if not chunk_tokens:
+        return 0.0
+    return len(query_tokens & chunk_tokens) / max(1, len(query_tokens))
+
+
 # ---------------------------------------------------------------------------
 # Text chunking
 # ---------------------------------------------------------------------------
@@ -243,7 +286,8 @@ class AnalyticsStore:
         trimmed = {k: self.conversations[k] for k in keys}
         self.conversations_file.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
 
-    def log_query(self, query: str, category: str, sources: list, response_time: float, chunks_retrieved: int):
+    def log_query(self, query: str, category: str, sources: list, response_time: float,
+                  chunks_retrieved: int, retrieval_status: str = "healthy", top_score: float = 0.0):
         entry = {
             "id": str(uuid.uuid4())[:8],
             "query": query,
@@ -251,6 +295,8 @@ class AnalyticsStore:
             "sources": [s.get("filename", "") for s in sources],
             "response_time": round(response_time, 2),
             "chunks_retrieved": chunks_retrieved,
+            "retrieval_status": retrieval_status,
+            "top_score": round(top_score, 4),
             "timestamp": datetime.now().isoformat(),
         }
         self.queries.append(entry)
@@ -300,6 +346,7 @@ class AnalyticsStore:
                 "queries_by_hour": [],
                 "top_sources": [],
                 "queries_over_time": [],
+                "retrieval_quality": {"healthy": 0, "low_confidence": 0, "no_hit": 0},
             }
 
         # Average response time
@@ -344,6 +391,11 @@ class AnalyticsStore:
             except Exception:
                 pass
         queries_over_time = sorted(day_counts.items())[-7:]
+        retrieval_quality = {"healthy": 0, "low_confidence": 0, "no_hit": 0}
+        for q in self.queries:
+            status = q.get("retrieval_status", "healthy")
+            if status in retrieval_quality:
+                retrieval_quality[status] += 1
 
         return {
             "total_queries": total_queries,
@@ -354,6 +406,7 @@ class AnalyticsStore:
             "queries_by_hour": [{"hour": h, "count": c} for h, c in enumerate(hour_counts)],
             "top_sources": [{"source": s, "count": n} for s, n in top_sources],
             "queries_over_time": [{"date": d, "count": n} for d, n in queries_over_time],
+            "retrieval_quality": retrieval_quality,
         }
 
 
@@ -375,26 +428,125 @@ class RAGEngine:
         for file_path in sorted(KNOWLEDGE_BASE_DIR.iterdir()):
             if file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
                 self._ingest_file(file_path)
-        self._build_index()
+        self._apply_persisted_metadata()
+        if not self._restore_index_if_possible():
+            self._build_index()
 
-    def _ingest_file(self, file_path: Path):
-        content = extract_text(file_path)
+    def _ingest_file(self, file_path: Path, created_at: Optional[str] = None):
+        content = normalize_text(extract_text(file_path))
         if not content.strip():
             return
         doc_id = hashlib.md5(file_path.name.encode()).hexdigest()[:12]
         category = detect_category(file_path.name)
+        existing = self.documents.get(doc_id)
+        if created_at is None and existing:
+            created_at = existing.created_at
+        updated_at = datetime.now().isoformat()
         text_chunks = chunk_text(content)
         doc = Document(doc_id=doc_id, filename=file_path.name, category=category,
-                       content=content, chunk_count=len(text_chunks))
+                       content=content, chunk_count=len(text_chunks),
+                       created_at=created_at, updated_at=updated_at)
         self.documents[doc_id] = doc
+        chunk_created_at = created_at or updated_at
         for i, text in enumerate(text_chunks):
             self.chunks.append(Chunk(
                 chunk_id=f"{doc_id}_{i}", doc_id=doc_id, filename=file_path.name,
-                category=category, text=text, position=i))
+                category=category, text=text, position=i, created_at=chunk_created_at))
+
+    def _index_signature(self) -> str:
+        signature = hashlib.md5()
+        for chunk in self.chunks:
+            signature.update(chunk.chunk_id.encode("utf-8"))
+            signature.update(b":")
+            signature.update(chunk.text.encode("utf-8"))
+            signature.update(b"\n")
+        return signature.hexdigest()
+
+    def _clear_index_snapshot(self):
+        for p in [INDEX_EMBEDDINGS_FILE, INDEX_MANIFEST_FILE]:
+            p.unlink(missing_ok=True)
+
+    def _persist_chunk_metadata(self):
+        payload = {
+            "saved_at": datetime.now().isoformat(),
+            "documents": [{
+                "doc_id": d.doc_id,
+                "filename": d.filename,
+                "category": d.category,
+                "chunk_count": d.chunk_count,
+                "created_at": d.created_at,
+                "updated_at": d.updated_at,
+            } for d in self.documents.values()],
+            "chunks": [{
+                "chunk_id": c.chunk_id,
+                "doc_id": c.doc_id,
+                "filename": c.filename,
+                "category": c.category,
+                "position": c.position,
+                "created_at": c.created_at,
+            } for c in self.chunks],
+        }
+        INDEX_METADATA_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _apply_persisted_metadata(self):
+        if not INDEX_METADATA_FILE.exists():
+            return
+        try:
+            payload = json.loads(INDEX_METADATA_FILE.read_text(encoding="utf-8"))
+            doc_map = {d["doc_id"]: d for d in payload.get("documents", [])}
+            chunk_map = {c["chunk_id"]: c for c in payload.get("chunks", [])}
+            for doc in self.documents.values():
+                saved = doc_map.get(doc.doc_id)
+                if saved:
+                    doc.created_at = saved.get("created_at", doc.created_at)
+                    doc.updated_at = saved.get("updated_at", doc.updated_at)
+            for chunk in self.chunks:
+                saved = chunk_map.get(chunk.chunk_id)
+                if saved:
+                    chunk.created_at = saved.get("created_at", chunk.created_at)
+        except Exception:
+            logger.warning("Failed to load chunk metadata snapshot", exc_info=True)
+
+    def _save_index_snapshot(self):
+        if self.embeddings is None or not self.chunks:
+            self._clear_index_snapshot()
+            self._persist_chunk_metadata()
+            return
+        np.save(INDEX_EMBEDDINGS_FILE, self.embeddings)
+        manifest = {
+            "updated_at": datetime.now().isoformat(),
+            "embedding_model": EMBEDDING_MODEL_NAME,
+            "chunk_count": len(self.chunks),
+            "signature": self._index_signature(),
+        }
+        INDEX_MANIFEST_FILE.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        self._persist_chunk_metadata()
+
+    def _restore_index_if_possible(self) -> bool:
+        if not INDEX_EMBEDDINGS_FILE.exists() or not INDEX_MANIFEST_FILE.exists() or not self.chunks:
+            return False
+        try:
+            manifest = json.loads(INDEX_MANIFEST_FILE.read_text(encoding="utf-8"))
+            if manifest.get("embedding_model") != EMBEDDING_MODEL_NAME:
+                return False
+            if manifest.get("chunk_count") != len(self.chunks):
+                return False
+            if manifest.get("signature") != self._index_signature():
+                return False
+            embeddings = np.load(INDEX_EMBEDDINGS_FILE)
+            if embeddings.shape[0] != len(self.chunks):
+                return False
+            self.embeddings = embeddings.astype(np.float32)
+            logger.info("Restored semantic index snapshot with %d embeddings", len(self.chunks))
+            return True
+        except Exception:
+            logger.warning("Failed to restore semantic index snapshot", exc_info=True)
+            return False
 
     def _build_index(self):
         if not self.chunks:
             self.embeddings = None
+            self._save_index_snapshot()
             return
         model = get_embedding_model()
         texts = [c.text for c in self.chunks]
@@ -402,19 +554,21 @@ class RAGEngine:
         emb = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
         self.embeddings = np.array(emb, dtype=np.float32)
         logger.info("Index built: %d embeddings, shape %s", len(texts), self.embeddings.shape)
+        self._save_index_snapshot()
 
     # Document management
     def add_document_bytes(self, filename: str, data: bytes) -> Document:
         save_path = KNOWLEDGE_BASE_DIR / filename
         save_path.write_bytes(data)
-        content = extract_text(save_path)
+        content = normalize_text(extract_text(save_path))
         if not content.strip():
             save_path.unlink(missing_ok=True)
             raise ValueError("The uploaded file appears to be empty or could not be read.")
         doc_id = hashlib.md5(filename.encode()).hexdigest()[:12]
+        previous_doc = self.documents.get(doc_id)
         self.chunks = [c for c in self.chunks if c.doc_id != doc_id]
         self.documents.pop(doc_id, None)
-        self._ingest_file(save_path)
+        self._ingest_file(save_path, created_at=previous_doc.created_at if previous_doc else None)
         self._build_index()
         return self.documents[doc_id]
 
@@ -449,10 +603,16 @@ class RAGEngine:
 
     # Retrieval
     def retrieve(self, query: str, top_k: int = TOP_K, category: Optional[str] = None) -> list[dict]:
+        query = preprocess_query(query)
+        category = category.strip() if category else None
+        if not query:
+            return []
         if not self.chunks or self.embeddings is None:
             return []
         model = get_embedding_model()
         query_emb = model.encode(query, normalize_embeddings=True)
+        query_tokens = tokenize(query)
+        candidate_count = top_k * RERANK_CANDIDATE_MULTIPLIER
 
         if category:
             indices = [i for i, c in enumerate(self.chunks) if c.category.lower() == category.lower()]
@@ -460,36 +620,43 @@ class RAGEngine:
                 return []
             subset = self.embeddings[indices]
             scores = np.dot(subset, query_emb)
-            local_top = np.argsort(scores)[::-1][:top_k]
+            local_top = np.argsort(scores)[::-1][:candidate_count]
             top_pairs = [(indices[i], float(scores[i])) for i in local_top]
         else:
             scores = np.dot(self.embeddings, query_emb)
-            top_idx = np.argsort(scores)[::-1][:top_k]
+            top_idx = np.argsort(scores)[::-1][:candidate_count]
             top_pairs = [(int(i), float(scores[i])) for i in top_idx]
 
         results = []
-        for idx, score in top_pairs:
-            if score < 0.15:
+        for idx, semantic_score in top_pairs:
+            if semantic_score < MIN_RELEVANCE_SCORE:
                 continue
             chunk = self.chunks[idx]
+            overlap_score = lexical_overlap_score(query_tokens, chunk.text)
+            # Prioritize semantic meaning (85%) and add a small keyword precision boost (15%).
+            reranked_score = RERANK_SEMANTIC_WEIGHT * semantic_score + RERANK_LEXICAL_WEIGHT * overlap_score
             results.append({
                 "chunk_id": chunk.chunk_id, "doc_id": chunk.doc_id,
                 "filename": chunk.filename, "category": chunk.category,
-                "text": chunk.text, "score": score, "position": chunk.position})
-        return results
+                "text": chunk.text, "score": reranked_score, "semantic_score": semantic_score,
+                "keyword_overlap": overlap_score, "position": chunk.position,
+                "created_at": chunk.created_at})
+        return heapq.nlargest(top_k, results, key=lambda r: r["score"])
 
     # Answer generation
     async def generate_answer(self, query: str, category: Optional[str] = None,
                               conversation_history: list = None) -> dict:
         self.query_count += 1
         start_time = time.time()
+        query = preprocess_query(query)
         logger.info("Query: %s | Category: %s", query[:80], category or "all")
 
         retrieved = self.retrieve(query, category=category)
 
         if not retrieved:
             response_time = round(time.time() - start_time, 2)
-            self.analytics.log_query(query, category or "", [], response_time, 0)
+            self.analytics.log_query(query, category or "", [], response_time, 0,
+                                     retrieval_status="no_hit", top_score=0.0)
             return {
                 "answer": "Information not found in knowledge base.",
                 "sources": [], "query": query, "chunks_retrieved": 0,
@@ -551,7 +718,10 @@ class RAGEngine:
 
         response_time = round(time.time() - start_time, 2)
         logger.info("Response generated in %.2fs | Sources: %d", response_time, len(sources))
-        self.analytics.log_query(query, category or "", sources, response_time, len(retrieved))
+        top_score = retrieved[0]["score"] if retrieved else 0.0
+        retrieval_status = "low_confidence" if top_score < LOW_CONFIDENCE_SCORE else "healthy"
+        self.analytics.log_query(query, category or "", sources, response_time, len(retrieved),
+                                 retrieval_status=retrieval_status, top_score=top_score)
 
         return {
             "answer": answer, "sources": sources, "query": query,
