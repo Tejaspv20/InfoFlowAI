@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import hashlib
+import heapq
 import re
 import time
 import uuid
@@ -32,9 +33,12 @@ TOP_K = 3
 MIN_RELEVANCE_SCORE = 0.15
 LOW_CONFIDENCE_SCORE = 0.30
 RERANK_SEMANTIC_WEIGHT = 0.85
+RERANK_LEXICAL_WEIGHT = 0.15
+RERANK_CANDIDATE_MULTIPLIER = 5
 INDEX_EMBEDDINGS_FILE = DATA_DIR / "embeddings_index.npy"
 INDEX_MANIFEST_FILE = DATA_DIR / "index_manifest.json"
 INDEX_METADATA_FILE = DATA_DIR / "chunk_metadata.json"
+assert abs((RERANK_SEMANTIC_WEIGHT + RERANK_LEXICAL_WEIGHT) - 1.0) < 1e-9
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("infoflow")
@@ -65,13 +69,12 @@ class Document:
     def __init__(self, doc_id: str, filename: str, category: str, content: str,
                  chunk_count: int = 0, created_at: Optional[str] = None,
                  updated_at: Optional[str] = None):
-        now = datetime.now().isoformat()
         self.doc_id = doc_id
         self.filename = filename
         self.category = category
         self.content = content
         self.chunk_count = chunk_count
-        self.created_at = created_at or now
+        self.created_at = created_at or datetime.now().isoformat()
         self.updated_at = updated_at or self.created_at
 
 
@@ -284,7 +287,7 @@ class AnalyticsStore:
         self.conversations_file.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
 
     def log_query(self, query: str, category: str, sources: list, response_time: float,
-                  chunks_retrieved: int, retrieval_status: str = "ok", top_score: float = 0.0):
+                  chunks_retrieved: int, retrieval_status: str = "healthy", top_score: float = 0.0):
         entry = {
             "id": str(uuid.uuid4())[:8],
             "query": query,
@@ -391,8 +394,6 @@ class AnalyticsStore:
         retrieval_quality = {"healthy": 0, "low_confidence": 0, "no_hit": 0}
         for q in self.queries:
             status = q.get("retrieval_status", "healthy")
-            if status == "ok":
-                status = "healthy"
             if status in retrieval_quality:
                 retrieval_quality[status] += 1
 
@@ -438,21 +439,28 @@ class RAGEngine:
         doc_id = hashlib.md5(file_path.name.encode()).hexdigest()[:12]
         category = detect_category(file_path.name)
         existing = self.documents.get(doc_id)
-        created_at = created_at or (existing.created_at if existing else None)
+        if created_at is None and existing:
+            created_at = existing.created_at
         updated_at = datetime.now().isoformat()
         text_chunks = chunk_text(content)
         doc = Document(doc_id=doc_id, filename=file_path.name, category=category,
                        content=content, chunk_count=len(text_chunks),
                        created_at=created_at, updated_at=updated_at)
         self.documents[doc_id] = doc
+        chunk_created_at = created_at or updated_at
         for i, text in enumerate(text_chunks):
             self.chunks.append(Chunk(
                 chunk_id=f"{doc_id}_{i}", doc_id=doc_id, filename=file_path.name,
-                category=category, text=text, position=i, created_at=updated_at))
+                category=category, text=text, position=i, created_at=chunk_created_at))
 
     def _index_signature(self) -> str:
-        payload = "\n".join(f"{c.chunk_id}:{hashlib.md5(c.text.encode('utf-8')).hexdigest()}" for c in self.chunks)
-        return hashlib.md5(payload.encode("utf-8")).hexdigest()
+        signature = hashlib.md5()
+        for chunk in self.chunks:
+            signature.update(chunk.chunk_id.encode("utf-8"))
+            signature.update(b":")
+            signature.update(chunk.text.encode("utf-8"))
+            signature.update(b"\n")
+        return signature.hexdigest()
 
     def _clear_index_snapshot(self):
         for p in [INDEX_EMBEDDINGS_FILE, INDEX_MANIFEST_FILE]:
@@ -557,8 +565,9 @@ class RAGEngine:
             save_path.unlink(missing_ok=True)
             raise ValueError("The uploaded file appears to be empty or could not be read.")
         doc_id = hashlib.md5(filename.encode()).hexdigest()[:12]
-        previous_doc = self.documents.pop(doc_id, None)
+        previous_doc = self.documents.get(doc_id)
         self.chunks = [c for c in self.chunks if c.doc_id != doc_id]
+        self.documents.pop(doc_id, None)
         self._ingest_file(save_path, created_at=previous_doc.created_at if previous_doc else None)
         self._build_index()
         return self.documents[doc_id]
@@ -595,6 +604,7 @@ class RAGEngine:
     # Retrieval
     def retrieve(self, query: str, top_k: int = TOP_K, category: Optional[str] = None) -> list[dict]:
         query = preprocess_query(query)
+        category = category.strip() if category else None
         if not query:
             return []
         if not self.chunks or self.embeddings is None:
@@ -602,10 +612,9 @@ class RAGEngine:
         model = get_embedding_model()
         query_emb = model.encode(query, normalize_embeddings=True)
         query_tokens = tokenize(query)
-        candidate_count = max(top_k * 5, top_k)
+        candidate_count = top_k * RERANK_CANDIDATE_MULTIPLIER
 
         if category:
-            category = category.strip()
             indices = [i for i, c in enumerate(self.chunks) if c.category.lower() == category.lower()]
             if not indices:
                 return []
@@ -624,18 +633,15 @@ class RAGEngine:
                 continue
             chunk = self.chunks[idx]
             overlap_score = lexical_overlap_score(query_tokens, chunk.text)
-            reranked_score = (
-                (RERANK_SEMANTIC_WEIGHT * semantic_score) +
-                ((1 - RERANK_SEMANTIC_WEIGHT) * overlap_score)
-            )
+            # Prioritize semantic meaning (85%) and add a small keyword precision boost (15%).
+            reranked_score = RERANK_SEMANTIC_WEIGHT * semantic_score + RERANK_LEXICAL_WEIGHT * overlap_score
             results.append({
                 "chunk_id": chunk.chunk_id, "doc_id": chunk.doc_id,
                 "filename": chunk.filename, "category": chunk.category,
                 "text": chunk.text, "score": reranked_score, "semantic_score": semantic_score,
                 "keyword_overlap": overlap_score, "position": chunk.position,
                 "created_at": chunk.created_at})
-        results.sort(key=lambda r: r["score"], reverse=True)
-        return results[:top_k]
+        return heapq.nlargest(top_k, results, key=lambda r: r["score"])
 
     # Answer generation
     async def generate_answer(self, query: str, category: Optional[str] = None,
@@ -713,7 +719,7 @@ class RAGEngine:
         response_time = round(time.time() - start_time, 2)
         logger.info("Response generated in %.2fs | Sources: %d", response_time, len(sources))
         top_score = retrieved[0]["score"] if retrieved else 0.0
-        retrieval_status = "low_confidence" if top_score < LOW_CONFIDENCE_SCORE else "ok"
+        retrieval_status = "low_confidence" if top_score < LOW_CONFIDENCE_SCORE else "healthy"
         self.analytics.log_query(query, category or "", sources, response_time, len(retrieved),
                                  retrieval_status=retrieval_status, top_score=top_score)
 
